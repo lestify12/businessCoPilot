@@ -1,0 +1,407 @@
+// Business Copilot — Prisma schema
+// Multi-tenant by companyId on every business table.
+//
+// NOTE on embeddings: for MVP simplicity DocumentChunk.embedding is a native
+// Float[]; similarity is computed in application code. Upgrade path: enable the
+// pgvector extension and switch to Unsupported("vector(1536)") + an ivfflat index.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  DISABLED
+}
+
+enum Provider {
+  GMAIL
+  WHATSAPP
+  SLACK
+  CRM
+}
+
+enum IntegrationStatus {
+  CONNECTED
+  DISCONNECTED
+}
+
+enum MessageStatus {
+  UNREAD
+  READ
+  ARCHIVED
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+}
+
+enum Priority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum QuotationStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PAID
+  OVERDUE
+}
+
+enum FollowUpStatus {
+  SCHEDULED
+  SENT
+  CANCELLED
+}
+
+enum DocumentStatus {
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum AiAgent {
+  TRIAGE
+  TASK_CREATOR
+  QUOTATION
+  FOLLOW_UP
+  KNOWLEDGE
+  REPORT
+}
+
+enum AiRunStatus {
+  SUCCESS
+  ERROR
+}
+
+// ---------------------------------------------------------------------------
+// Identity & tenancy
+// ---------------------------------------------------------------------------
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  plan      String   @default("free")
+  createdAt DateTime @default(now())
+
+  memberships Membership[]
+  invitations Invitation[]
+  integrations Integration[]
+  messages    Message[]
+  tasks       Task[]
+  quotations  Quotation[]
+  invoices    Invoice[]
+  followUps   FollowUp[]
+  documents   Document[]
+  documentChunks DocumentChunk[]
+  reports     Report[]
+  auditLogs   AuditLog[]
+  aiRuns      AiRun[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String?
+  passwordHash String?
+  createdAt    DateTime @default(now())
+
+  memberships  Membership[]
+  assignedTasks Task[] @relation("TaskAssignee")
+  uploadedDocuments Document[]
+  auditLogs    AuditLog[]
+}
+
+model Membership {
+  id        String           @id @default(cuid())
+  userId    String
+  companyId String
+  role      Role             @default(MEMBER)
+  status    MembershipStatus @default(ACTIVE)
+  createdAt DateTime         @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, companyId])
+  @@index([companyId])
+}
+
+model Invitation {
+  id        String   @id @default(cuid())
+  companyId String
+  email     String
+  role      Role     @default(MEMBER)
+  token     String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+}
+
+// ---------------------------------------------------------------------------
+// Messaging / inbox
+// ---------------------------------------------------------------------------
+
+model Integration {
+  id        String            @id @default(cuid())
+  companyId String
+  provider  Provider
+  status    IntegrationStatus @default(CONNECTED)
+  isMock    Boolean           @default(true)
+  config    Json?
+  createdAt DateTime          @default(now())
+
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@unique([companyId, provider])
+  @@index([companyId])
+}
+
+model Message {
+  id            String        @id @default(cuid())
+  companyId     String
+  integrationId String
+  provider      Provider
+  externalId    String?
+  sender        String
+  subject       String?
+  body          String
+  receivedAt    DateTime      @default(now())
+  status        MessageStatus @default(UNREAD)
+  aiIntent      String?
+  aiUrgency     Priority?
+  aiCategory    String?
+  aiSummary     String?
+  raw           Json?
+
+  company     Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  integration Integration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  tasks       Task[]
+  quotations  Quotation[]
+
+  @@index([companyId, status])
+  @@index([companyId, provider])
+}
+
+// ---------------------------------------------------------------------------
+// AI-driven work
+// ---------------------------------------------------------------------------
+
+model Task {
+  id              String     @id @default(cuid())
+  companyId       String
+  title           String
+  description     String?
+  status          TaskStatus @default(TODO)
+  priority        Priority   @default(MEDIUM)
+  dueDate         DateTime?
+  assigneeId      String?
+  sourceMessageId String?
+  createdByAi     Boolean    @default(false)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  assignee      User?    @relation("TaskAssignee", fields: [assigneeId], references: [id])
+  sourceMessage Message? @relation(fields: [sourceMessageId], references: [id])
+
+  @@index([companyId, status])
+}
+
+model Quotation {
+  id              String          @id @default(cuid())
+  companyId       String
+  customerName    String
+  customerEmail   String?
+  status          QuotationStatus @default(DRAFT)
+  currency        String          @default("USD")
+  subtotal        Float           @default(0)
+  taxRate         Float           @default(0)
+  tax             Float           @default(0)
+  total           Float           @default(0)
+  notes           String?
+  sourceMessageId String?
+  createdByAi     Boolean         @default(false)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  company       Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  sourceMessage Message?            @relation(fields: [sourceMessageId], references: [id])
+  lineItems     QuotationLineItem[]
+  invoices      Invoice[]
+
+  @@index([companyId, status])
+}
+
+model QuotationLineItem {
+  id          String @id @default(cuid())
+  quotationId String
+  description String
+  qty         Float  @default(1)
+  unitPrice   Float  @default(0)
+  lineTotal   Float  @default(0)
+
+  quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+
+  @@index([quotationId])
+}
+
+model Invoice {
+  id            String        @id @default(cuid())
+  companyId     String
+  quotationId   String?
+  customerName  String
+  customerEmail String?
+  amount        Float         @default(0)
+  currency      String        @default("USD")
+  status        InvoiceStatus @default(SENT)
+  dueDate       DateTime
+  issuedAt      DateTime      @default(now())
+  number        String
+
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  quotation Quotation? @relation(fields: [quotationId], references: [id])
+  followUps FollowUp[]
+
+  @@index([companyId, status])
+}
+
+model FollowUp {
+  id           String         @id @default(cuid())
+  companyId    String
+  invoiceId    String
+  scheduledFor DateTime       @default(now())
+  channel      String         @default("email")
+  status       FollowUpStatus @default(SCHEDULED)
+  aiDraft      String?
+  subject      String?
+  sentAt       DateTime?
+  createdAt    DateTime       @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, status])
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge base (RAG)
+// ---------------------------------------------------------------------------
+
+model Document {
+  id           String         @id @default(cuid())
+  companyId    String
+  title        String
+  fileUrl      String?
+  mimeType     String?
+  status       DocumentStatus @default(PROCESSING)
+  uploadedById String?
+  createdAt    DateTime       @default(now())
+
+  company    Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  uploadedBy User?           @relation(fields: [uploadedById], references: [id])
+  chunks     DocumentChunk[]
+
+  @@index([companyId])
+}
+
+model DocumentChunk {
+  id         String  @id @default(cuid())
+  documentId String
+  companyId  String
+  content    String
+  embedding  Float[]
+  metadata   Json?
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([documentId])
+}
+
+// ---------------------------------------------------------------------------
+// Reports & governance
+// ---------------------------------------------------------------------------
+
+model Report {
+  id            String   @id @default(cuid())
+  companyId     String
+  type          String
+  periodStart   DateTime
+  periodEnd     DateTime
+  data          Json
+  generatedByAi Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  companyId  String
+  actorId    String?
+  actorLabel String   @default("system")
+  action     String
+  entityType String?
+  entityId   String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  actor   User?   @relation(fields: [actorId], references: [id])
+
+  @@index([companyId, createdAt])
+}
+
+model AiRun {
+  id        String      @id @default(cuid())
+  companyId String
+  agent     AiAgent
+  model     String
+  status    AiRunStatus @default(SUCCESS)
+  inputRef  String?
+  tokensIn  Int         @default(0)
+  tokensOut Int         @default(0)
+  latencyMs Int         @default(0)
+  error     String?
+  createdAt DateTime    @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt])
+}
